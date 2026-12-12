@@ -1,3 +1,4 @@
+
 name: Build APK
 on: [push, workflow_dispatch]
 jobs:
@@ -11,20 +12,20 @@ jobs:
       - name: Generate project
         run: |
           mkdir -p app/src/main/java/com/bee/swarm app/src/main/res/xml
-
+ 
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           include ':app'
           EOF
-
+ 
           cat > build.gradle <<'EOF'
           plugins {
               id 'com.android.application' version '8.5.2' apply false
               id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
           }
           EOF
-
+ 
           cat > app/build.gradle <<'EOF'
           plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
           android {
@@ -35,7 +36,7 @@ jobs:
               kotlinOptions { jvmTarget = '17' }
           }
           EOF
-
+ 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <application android:label="Bee Macro" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
@@ -53,7 +54,7 @@ jobs:
             </application>
           </manifest>
           EOF
-
+ 
           cat > app/src/main/res/xml/service.xml <<'EOF'
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityFeedbackType="feedbackGeneric"
@@ -61,5 +62,365 @@ jobs:
               android:canPerformGestures="true"
               android:canTakeScreenshot="true"/>
           EOF
-
-          cat > app/src/main/java/com/bee/swarm/MainActivity.kt
+ 
+          cat > app/src/main/java/com/bee/swarm/MainActivity.kt <<'EOF'
+          package com.bee.swarm
+ 
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.*
+ 
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val p = getSharedPreferences("p", 0)
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40) }
+                  fun field(title: String, key: String, def: Int): EditText {
+                      box.addView(TextView(this).apply { text = title })
+                      return EditText(this).apply {
+                          inputType = InputType.TYPE_CLASS_NUMBER
+                          setText(p.getInt(key, def).toString())
+                          box.addView(this)
+                      }
+                  }
+                  val side = field("Сторона квадрата, мс", "side", 1500)
+                  val slots = (1..7).map { i ->
+                      val on = CheckBox(this).apply { text = "Слот $i"; isChecked = p.getBoolean("on$i", false); box.addView(this) }
+                      on to field("каждые N секунд", "t$i", 30)
+                  }
+                  box.addView(Button(this).apply {
+                      text = "Сохранить и открыть спец. возможности"
+                      setOnClickListener {
+                          val e = p.edit().putInt("side", (side.text.toString().toIntOrNull() ?: 1500).coerceIn(300, 20000))
+                          slots.forEachIndexed { i, (on, f) ->
+                              e.putBoolean("on${i + 1}", on.isChecked).putInt("t${i + 1}", f.text.toString().toIntOrNull() ?: 30)
+                          }
+                          e.apply()
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  })
+                  setContentView(ScrollView(this).apply { addView(box) })
+              }
+          }
+          EOF
+ 
+          cat > app/src/main/java/com/bee/swarm/MacroService.kt <<'EOF'
+          package com.bee.swarm
+ 
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.accessibilityservice.GestureDescription.StrokeDescription
+          import android.graphics.*
+          import android.os.*
+          import android.view.*
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.*
+          import kotlin.math.abs
+ 
+          class MacroService : AccessibilityService() {
+              private val h = Handler(Looper.getMainLooper())
+              private val p by lazy { getSharedPreferences("p", 0) }
+              private lateinit var wm: WindowManager
+              private var panel: LinearLayout? = null
+              private lateinit var status: TextView
+              private lateinit var bar: ProgressBar
+              private var run = 0
+              private var dir = 0
+              private var rec: String? = null
+              private val fields = listOf("Подсолнухи", "Одуванчики", "Грибы", "Голубые цветы", "Клевер",
+                  "Клубника", "Паучье поле", "Бамбук", "Ананасы", "Сосновый лес")
+              private val loc get() = p.getInt("loc", 0)
+              private var busy = false
+              private var calibrating = false
+              private var pad = listOf<View>()
+              private val tokens = mutableListOf<Int>()
+              private val last = LongArray(8)
+ 
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  val menu = panel ?: return
+                  val app = e?.packageName?.toString() ?: return
+                  if (app.startsWith("com.roblox.client")) {
+                      if (menu.visibility != View.VISIBLE && !calibrating) menu.visibility = View.VISIBLE
+                      return
+                  }
+                  val own = app == packageName && e.className?.toString()?.endsWith("MainActivity") != true
+                  if (own || app == "com.android.systemui" || listOf("inputmethod", "keyboard", "honeyboard").any { it in app }) return
+                  run++
+                  rec = null
+                  arrows(false)
+                  status.text = "Стоп (вышел из Roblox)"
+                  menu.visibility = View.GONE
+              }
+              override fun onInterrupt() { run++ }
+ 
+              override fun onServiceConnected() {
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xAA000000.toInt()) }
+                  status = TextView(this).apply { text = "🐝 Меню Bee Macro"; setTextColor(Color.YELLOW); setPadding(16, 8, 16, 8) }
+                  box.addView(status)
+                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+                  box.addView(bar, LinearLayout.LayoutParams(-1, 20))
+                  val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+                  box.addView(body)
+                  status.setOnClickListener { body.visibility = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+                  fun row(vararg items: Pair<String, () -> Unit>) = LinearLayout(this).also { line ->
+                      for ((t, f) in items) line.addView(Button(this).apply { text = t; setOnClickListener { f() } },
+                          LinearLayout.LayoutParams(0, -2, 1f))
+                      body.addView(line, LinearLayout.LayoutParams((220 * resources.displayMetrics.density).toInt(), -2))
+                  }
+                  row("▶ Старт" to { rec = null; arrows(false); start() }, "■ Стоп" to { run++; status.text = "Стоп" })
+                  row("⚙ Точки" to { run++; rec = null; arrows(false); setup() })
+                  row("📍 Сменить поле" to {
+                      run++; rec = null; arrows(false)
+                      p.edit().putInt("loc", (loc + 1) % fields.size).apply()
+                      status.text = "Поле: ${fields[loc]}"
+                  })
+                  row("● В улей" to { record("to") }, "● На поле" to { record("back") })
+                  pad = listOf(
+                      row("↑" to { press(0) }, "↓" to { press(2) }, "←" to { press(3) }, "→" to { press(1) }),
+                      row("Прыжок" to { press(4) }, "✓ Готово" to { save() }))
+                  arrows(false)
+                  val lp = params(-2, -2).apply { gravity = Gravity.TOP or Gravity.END; y = 150 }
+                  box.visibility = View.GONE
+                  wm.addView(box, lp)
+                  panel = box
+              }
+ 
+              override fun onDestroy() { run++; panel?.let { wm.removeView(it) }; super.onDestroy() }
+ 
+              private fun params(w: Int, ht: Int) = WindowManager.LayoutParams(
+                  w, ht, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                  PixelFormat.TRANSLUCENT
+              ).apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS }
+ 
+              private fun arrows(show: Boolean) = pad.forEach { it.visibility = if (show) View.VISIBLE else View.GONE }
+ 
+              private fun record(key: String) {
+                  if (x("j") < 0) { status.text = "Сначала ⚙ Точки"; return }
+                  run++; rec = key; tokens.clear(); busy = false; arrows(true)
+                  status.text = "${fields[loc]}: веди стрелками"
+              }
+ 
+              private fun save() {
+                  val key = rec ?: return
+                  p.edit().putString("${key}_$loc", tokens.joinToString(",")).apply()
+                  if (key == "back") {
+                      val place = loc
+                      shot { bmp -> if (bmp != null) p.edit().putString("snap_$place", view(bmp).joinToString(",")).apply() }
+                  }
+                  status.text = "Путь сохранён: ${tokens.size} шагов"
+                  rec = null; arrows(false)
+              }
+ 
+              private fun press(t: Int) {
+                  if (busy || rec == null) return
+                  busy = true
+                  act(t, { busy = false; status.text = "Шаг не прошёл" }) { busy = false; tokens.add(t); status.text = "Шагов: ${tokens.size}" }
+              }
+ 
+              private fun act(t: Int, fail: () -> Unit, done: () -> Unit) {
+                  if (t == 4) send(listOf(tap(x("p"), y("p"), 0)), fail, done)
+                  else move(t, 400, false, fail, done)
+              }
+ 
+              private fun view(b: Bitmap) = (0 until 144).map {
+                  b.getPixel(b.width / 4 + b.width / 2 * (it % 16) / 16, b.height / 4 + b.height / 2 * (it / 16) / 9)
+              }
+ 
+              private fun similar(b: Bitmap): Int {
+                  val old = p.getString("snap_$loc", "")!!.split(",").mapNotNull { it.toIntOrNull() }
+                  if (old.size != 144) return 100
+                  return view(b).zip(old).count { (n, o) ->
+                      abs(Color.red(n) - Color.red(o)) + abs(Color.green(n) - Color.green(o)) + abs(Color.blue(n) - Color.blue(o)) < 100
+                  } * 100 / 144
+              }
+ 
+              private fun arrive(id: Int) {
+                  shot { bmp ->
+                      if (id != run) return@shot
+                      val match = if (bmp != null) similar(bmp) else 100
+                      if (match < 45) { run++; status.text = "Заблудился (сходство $match%) — стоп" }
+                      else { dir = 0; step(id) }
+                  }
+              }
+ 
+              private fun route(key: String) = p.getString("${key}_$loc", "")!!.split(",").mapNotNull { it.toIntOrNull() }
+ 
+              private fun play(id: Int, path: List<Int>, i: Int, done: () -> Unit) {
+                  if (id != run) return
+                  if (i == path.size) { done(); return }
+                  act(path[i], { run++; status.text = "Путь прерван — стоп" }) {
+                      h.postDelayed({ play(id, path, i + 1, done) }, 150)
+                  }
+              }
+ 
+              private fun deliver(id: Int) {
+                  status.text = "Несу пыльцу в улей"
+                  play(id, route("to"), 0) {
+                      h.postDelayed({
+                          if (id == run) send(listOf(tap(x("h"), y("h"), 0)), { run++; status.text = "Стоп" }) { convert(id, 0) }
+                      }, 800)
+                  }
+              }
+ 
+              private fun convert(id: Int, tries: Int) {
+                  h.postDelayed({
+                      if (id == run) shot { bmp ->
+                          if (id != run) return@shot
+                          val percent = if (bmp != null) fill(bmp) else 100
+                          bar.progress = percent
+                          status.text = "Сдаю: $percent%"
+                          if (percent <= 5) h.postDelayed({
+                              play(id, route("back"), 0) { arrive(id) }
+                          }, 8000)
+                          else if (tries < 100) convert(id, tries + 1)
+                          else { run++; status.text = "Не сдаётся — стоп" }
+                      }
+                  }, 3000)
+              }
+ 
+              private fun setup() {
+                  val keys = mutableListOf("j" to "центр джойстика", "d" to "пустое место для копания",
+                      "b" to "ЛЕВЫЙ край шкалы пыльцы (сумка пустая)", "e" to "ПРАВЫЙ край шкалы пыльцы",
+                      "p" to "кнопка прыжка", "h" to "место кнопки Make Honey")
+                  for (i in 1..7) if (p.getBoolean("on$i", false)) keys.add("s$i" to "слот $i")
+                  calibrating = true
+                  panel?.visibility = View.GONE
+                  ask(keys, 0)
+              }
+ 
+              private fun ask(keys: List<Pair<String, String>>, i: Int) {
+                  if (i == keys.size) {
+                      h.postDelayed({
+                          shot { bmp ->
+                              if (bmp != null) p.edit().putString("cols", sample(bmp).joinToString(",")).apply()
+                              calibrating = false
+                              panel?.visibility = View.VISIBLE
+                              status.text = if (bmp != null) "Настроено ✓" else "Экран не прочитан"
+                          }
+                      }, 1200)
+                      return
+                  }
+                  val v = TextView(this).apply {
+                      text = "Нажми: ${keys[i].second}"
+                      textSize = 20f; setTextColor(Color.WHITE); gravity = Gravity.CENTER_HORIZONTAL
+                      setBackgroundColor(0x55000000)
+                  }
+                  v.setOnTouchListener { _, e ->
+                      if (e.action == MotionEvent.ACTION_UP) {
+                          p.edit().putFloat("x${keys[i].first}", e.rawX).putFloat("y${keys[i].first}", e.rawY).apply()
+                          wm.removeView(v)
+                          ask(keys, i + 1)
+                      }
+                      true
+                  }
+                  wm.addView(v, params(-1, -1))
+              }
+ 
+              private fun x(k: String) = p.getFloat("x$k", -1f)
+              private fun y(k: String) = p.getFloat("y$k", -1f)
+ 
+              private fun sample(b: Bitmap) = (0..29).map {
+                  val px = x("b") + (x("e") - x("b")) * it / 29
+                  b.getPixel(px.toInt().coerceIn(0, b.width - 1), y("b").toInt().coerceIn(0, b.height - 1))
+              }
+ 
+              private fun fill(b: Bitmap): Int {
+                  val old = p.getString("cols", "")!!.split(",").mapNotNull { it.toIntOrNull() }
+                  if (old.size != 30) return 0
+                  return sample(b).zip(old).count { (n, o) ->
+                      abs(Color.red(n) - Color.red(o)) + abs(Color.green(n) - Color.green(o)) + abs(Color.blue(n) - Color.blue(o)) > 60
+                  } * 100 / 30
+              }
+ 
+              private fun shot(f: (Bitmap?) -> Unit) {
+                  takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                      override fun onSuccess(r: ScreenshotResult) {
+                          val bmp = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
+                          r.hardwareBuffer.close()
+                          f(bmp)
+                      }
+                      override fun onFailure(code: Int) = f(null)
+                  })
+              }
+ 
+              private fun start() {
+                  if (x("j") < 0 || x("d") < 0 || x("e") < 0) { status.text = "Сначала ⚙ Точки"; return }
+                  run++; dir = 0; last.fill(0)
+                  val id = run
+                  status.text = "Старт через 2 с"
+                  h.postDelayed({ step(id) }, 2000)
+              }
+ 
+              private fun step(id: Int) {
+                  if (id != run) return
+                  shot { bmp ->
+                      if (id != run) return@shot
+                      val percent = if (bmp != null) fill(bmp) else 0
+                      bar.progress = percent
+                      if (percent >= 90) {
+                          if (route("to").isNotEmpty() && route("back").isNotEmpty() && x("h") >= 0) deliver(id)
+                          else {
+                              status.text = "Сумка $percent% — запиши пути"
+                              h.postDelayed({ step(id) }, 2000)
+                          }
+                          return@shot
+                      }
+                      val t = SystemClock.elapsedRealtime()
+                      val slot = (1..7).firstOrNull {
+                          val every = p.getInt("t$it", 0)
+                          p.getBoolean("on$it", false) && every > 0 && x("s$it") >= 0 && (last[it] == 0L || t - last[it] >= every * 1000L)
+                      }
+                      if (slot != null) {
+                          last[slot] = t
+                          status.text = "Слот $slot"
+                          send(listOf(tap(x("s$slot"), y("s$slot"), 0)), { h.postDelayed({ step(id) }, 1000) }) { h.postDelayed({ step(id) }, 400) }
+                      } else walk(id)
+                  }
+              }
+ 
+              private fun tap(px: Float, py: Float, at: Long) =
+                  StrokeDescription(Path().apply { moveTo(px, py) }, at, 60)
+ 
+              private fun walk(id: Int) {
+                  status.text = "Фарм: ${fields[loc]}"
+                  move(dir, p.getInt("side", 1500).toLong(), true, { h.postDelayed({ step(id) }, 1000) }) {
+                      if (id == run) { dir = (dir + 1) % 4; h.postDelayed({ step(id) }, 350) }
+                  }
+              }
+ 
+              private fun move(d: Int, ms: Long, dig: Boolean, fail: () -> Unit, done: () -> Unit) {
+                  val jx = x("j"); val jy = y("j")
+                  val r = resources.displayMetrics.heightPixels * 0.14f
+                  val tx = (jx + listOf(0f, r, 0f, -r)[d]).coerceAtLeast(1f)
+                  val ty = (jy + listOf(-r, 0f, r, 0f)[d]).coerceAtLeast(1f)
+                  val first = StrokeDescription(Path().apply { moveTo(jx, jy); lineTo(tx, ty) }, 0, 80, true)
+                  send(listOf(first), fail) {
+                      val strokes = mutableListOf(first.continueStroke(Path().apply { moveTo(tx, ty); lineTo(tx + 1, ty) }, 0, ms, false))
+                      var at = 100L
+                      while (dig && at < ms - 100 && strokes.size < 10) { strokes.add(tap(x("d"), y("d"), at)); at += 500 }
+                      send(strokes, fail, done)
+                  }
+              }
+ 
+              private fun send(s: List<StrokeDescription>, fail: () -> Unit, done: () -> Unit) {
+                  val id = run
+                  val g = GestureDescription.Builder().apply { s.forEach { addStroke(it) } }.build()
+                  val ok = dispatchGesture(g, object : GestureResultCallback() {
+                      override fun onCompleted(d: GestureDescription?) { if (id == run) done() }
+                      override fun onCancelled(d: GestureDescription?) { if (id == run) fail() }
+                  }, null)
+                  if (!ok) fail()
+              }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BeeMacro
+          path: app/build/outputs/apk/debug/app-debug.apk
+ 
